@@ -468,18 +468,26 @@ def push_recent_mode(state: dict[str, Any]) -> int:
     return 0 if ok else 1
 
 
-def is_trading_day(d: datetime | None = None) -> bool:
-    """是否为 A 股交易日：周一至周五且非中国法定节假日。"""
+def is_trading_day(d: datetime | None = None) -> tuple[bool, str]:
+    """判断是否为 A 股交易日，返回 (是否交易日, 原因)。
+
+    规则：周一至周五，且非中国法定节假日。
+    库数据超出支持年份时，降级为仅按周末判断，并返回告警原因。
+    """
     d = d or datetime.now(CN_TZ)
     if d.weekday() >= 5:  # 5=周六 6=周日
-        return False
-    if _cn_is_holiday is not None:
-        try:
-            if _cn_is_holiday(d.date()):
-                return False
-        except Exception:  # noqa: BLE001
-            pass  # 超出库支持年份时按普通工作日处理
-    return True
+        return False, "周末"
+    if _cn_is_holiday is None:
+        return True, "节假日库未安装，仅按周末判断"
+    try:
+        if _cn_is_holiday(d.date()):
+            return False, "法定节假日"
+    except NotImplementedError:
+        # 库不支持该年份（如 2028+），降级处理并提示升级
+        return True, f"⚠️ 节假日库不支持 {d.year} 年，本次仅按周末判断，请升级 chinese-calendar"
+    except Exception as exc:  # noqa: BLE001
+        return True, f"⚠️ 节假日判断异常({exc})，本次仅按周末判断"
+    return True, "交易日"
 
 
 def main() -> int:
@@ -495,10 +503,18 @@ def main() -> int:
         return push_recent_mode(state)
 
     # 定时模式：法定节假日跳过（A 股休市）
-    if not is_trading_day():
+    trading, reason = is_trading_day()
+    if not trading:
         now = datetime.now(CN_TZ).strftime("%Y-%m-%d %A")
-        print(f"[INFO] {now} 为周末或法定节假日，A 股休市，跳过本次抓取")
+        print(f"[INFO] {now} 为{reason}，A 股休市，跳过本次抓取")
         return 0
+    # 节假日库降级时提醒一次（按年份去重，避免每 5 分钟刷屏）
+    if reason.startswith("⚠️"):
+        year = datetime.now(CN_TZ).year
+        if state.get("holiday_warn_year") != year:
+            send_dingtalk(f"【NGA 监控提醒】{reason}\n节假日判断可能不准确，请升级依赖后重新部署。")
+            state["holiday_warn_year"] = year
+            save_state(state)
 
     # GitHub Actions 定时运行可能因高峰延迟而排队，避免短时间内重复执行
     last_check = state.get("last_check")
