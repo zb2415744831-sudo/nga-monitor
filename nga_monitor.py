@@ -34,6 +34,12 @@ from typing import Any
 import requests
 from bs4 import BeautifulSoup
 
+# 中国法定节假日判断（用于跳过 A 股休市日）
+try:
+    from chinese_calendar import is_holiday as _cn_is_holiday
+except ImportError:  # 未安装时降级：只按周一至周五判断
+    _cn_is_holiday = None
+
 CN_TZ = timezone(timedelta(hours=8))
 
 AUTHOR_ID = os.getenv("NGA_AUTHOR_ID") or "150058"
@@ -172,7 +178,13 @@ def fetch_posts(hosts: list[str] | None = None) -> list[dict[str, Any]]:
                 continue
             if "postcontent" in candidate and "topicrow" in candidate:
                 print(f"[OK] {host} 返回有效页面")
-                return parse_posts(candidate)
+                posts = parse_posts(candidate)
+                # 批量注入每条发言的精确时间
+                times = fetch_post_times_bulk([host] + [h for h in hosts if h != host])
+                for p in posts:
+                    if p["pid"] in times:
+                        p["time"] = times[p["pid"]]
+                return posts
             print(f"[WARN] {host} 页面无有效数据", file=sys.stderr)
             break
 
@@ -225,6 +237,52 @@ def parse_posts(html: str) -> list[dict[str, Any]]:
     posts.sort(key=lambda p: int(p["pid"]), reverse=True)
     print(f"[INFO] 解析到 {len(posts)} 条发言")
     return posts
+
+
+def fetch_post_times_bulk(hosts: list[str] | None = None) -> dict[str, str]:
+    """通过 JSON 接口一次获取所有回复的精确时间，返回 {pid: 'MM-DD HH:MM'}。
+
+    NGA 的 thread.php?__output=12 把回复嵌套在 result.__T[].__P[] 中，
+    每条含 postdate（Unix 秒）。一次请求即可拿到全部，比逐条请求高效且不易被封。
+    """
+    hosts = hosts or HOSTS[:2]
+    path = f"/thread.php?searchpost=1&authorid={AUTHOR_ID}&__output=12&page=1"
+    result: dict[str, str] = {}
+    for host in hosts:
+        for attempt in range(5):
+            try:
+                resp = SESSION.get(f"https://{host}{path}", timeout=20)
+                txt = resp.text.strip()
+                if resp.status_code != 200 or not txt.startswith("{"):
+                    time.sleep(1)
+                    continue
+                data = json.loads(txt)
+                if data.get("code") != 0:
+                    time.sleep(1)
+                    continue
+                topics = data.get("result", {}).get("__T", [])
+                if isinstance(topics, dict):
+                    topics = list(topics.values())
+                for topic in topics:
+                    if not isinstance(topic, dict):
+                        continue
+                    posts = topic.get("__P", [])
+                    if isinstance(posts, dict):
+                        posts = [v for v in posts.values() if isinstance(v, dict)]
+                    for p in posts:
+                        if not isinstance(p, dict):
+                            continue
+                        pid = str(p.get("pid") or "")
+                        ts = p.get("postdate")
+                        if pid and ts and str(ts).isdigit():
+                            result[pid] = datetime.fromtimestamp(int(ts), CN_TZ).strftime("%m-%d %H:%M")
+                if result:
+                    print(f"[INFO] 批量获取到 {len(result)} 条发言时间")
+                    return result
+            except Exception as exc:  # noqa: BLE001
+                print(f"[WARN] 批量时间获取失败: {exc}", file=sys.stderr)
+            time.sleep(1)
+    return result
 
 
 def fetch_post_time(post: dict[str, Any], hosts: list[str] | None = None) -> str:
@@ -410,6 +468,20 @@ def push_recent_mode(state: dict[str, Any]) -> int:
     return 0 if ok else 1
 
 
+def is_trading_day(d: datetime | None = None) -> bool:
+    """是否为 A 股交易日：周一至周五且非中国法定节假日。"""
+    d = d or datetime.now(CN_TZ)
+    if d.weekday() >= 5:  # 5=周六 6=周日
+        return False
+    if _cn_is_holiday is not None:
+        try:
+            if _cn_is_holiday(d.date()):
+                return False
+        except Exception:  # noqa: BLE001
+            pass  # 超出库支持年份时按普通工作日处理
+    return True
+
+
 def main() -> int:
     missing = [n for n, v in (("NGA_COOKIES", COOKIES), ("DINGTALK_WEBHOOK", WEBHOOK), ("DINGTALK_SECRET", SECRET)) if not v]
     if missing and not DRY_RUN:
@@ -418,9 +490,15 @@ def main() -> int:
 
     state = load_state()
 
-    # ---------- 手动模式：推送最近 N 条 ----------
+    # ---------- 手动模式：推送最近 N 条（不受节假日限制） ----------
     if PUSH_RECENT > 0:
         return push_recent_mode(state)
+
+    # 定时模式：法定节假日跳过（A 股休市）
+    if not is_trading_day():
+        now = datetime.now(CN_TZ).strftime("%Y-%m-%d %A")
+        print(f"[INFO] {now} 为周末或法定节假日，A 股休市，跳过本次抓取")
+        return 0
 
     # GitHub Actions 定时运行可能因高峰延迟而排队，避免短时间内重复执行
     last_check = state.get("last_check")
