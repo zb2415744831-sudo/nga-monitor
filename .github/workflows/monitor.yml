@@ -17,8 +17,14 @@ on:
     - cron: '*/5 6 * * 1-5'
     # 下午 15:00-15:30
     - cron: '0-30/5 7 * * 1-5'
-  # 允许在 Actions 页面手动触发（调试用）
+  # 手动触发：可选择推送最近 N 条；填 0 则按增量模式只推新发言
   workflow_dispatch:
+    inputs:
+      recent_count:
+        description: '推送最近多少条发言（默认 20；填 0 = 只推新增）'
+        required: false
+        default: '20'
+        type: string
 
 concurrency:
   group: nga-monitor
@@ -52,6 +58,8 @@ jobs:
           NGA_AUTHOR_ID: ${{ secrets.NGA_AUTHOR_ID }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          # 定时触发时 inputs 为空 -> 0 -> 增量模式；手动触发时取输入值
+          PUSH_RECENT: ${{ inputs.recent_count || '0' }}
         run: python nga_monitor.py
 
       - name: 持久化去重状态
