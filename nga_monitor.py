@@ -144,27 +144,35 @@ def fetch_posts(hosts: list[str] | None = None) -> list[dict[str, Any]]:
     # 注意：NGA 对查询串顺序敏感，保持与浏览器一致的参数顺序更稳定
     path = f"/thread.php?authorid={AUTHOR_ID}&searchpost=1&fid=0"
 
-    html = None
+    # 对 2048「服务器忙」按秒重试（NGA 社区契约建议），再轮换域名
+    login_failed = False
     for host in hosts:
         url = f"https://{host}{path}"
         print(f"[INFO] 抓取 {url}")
-        candidate = _fetch_html(url)
-        if candidate is None:
-            continue
-        err = _check_error(candidate)
-        if err:
-            print(f"[WARN] {host}: {err}", file=sys.stderr)
-            continue
-        if "postcontent" in candidate and "topicrow" in candidate:
-            html = candidate
-            print(f"[OK] {host} 返回有效页面")
+        for attempt in range(5):
+            candidate = _fetch_html(url, retries=0)
+            if candidate is None:
+                time.sleep(1)
+                continue
+            err = _check_error(candidate)
+            if err:
+                print(f"[WARN] {host} 第{attempt + 1}次: {err}", file=sys.stderr)
+                if "登录态失效" in err:
+                    login_failed = True
+                # 2048 是临时限流，继续重试；登录失效则直接跳出
+                if "登录态失效" in err:
+                    break
+                time.sleep(1)
+                continue
+            if "postcontent" in candidate and "topicrow" in candidate:
+                print(f"[OK] {host} 返回有效页面")
+                return parse_posts(candidate)
+            print(f"[WARN] {host} 页面无有效数据", file=sys.stderr)
             break
-        print(f"[WARN] {host} 页面无有效数据", file=sys.stderr)
 
-    if html is None:
-        raise RuntimeError("所有 NGA 域名均抓取失败（可能被限流或登录态失效）")
-
-    return parse_posts(html)
+    if login_failed:
+        raise RuntimeError("NGA 登录态失效")
+    raise RuntimeError("所有 NGA 域名均抓取失败（疑似被限流）")
 
 
 def parse_posts(html: str) -> list[dict[str, Any]]:
@@ -341,9 +349,19 @@ def main() -> int:
     try:
         posts = fetch_posts()
     except RuntimeError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        send_dingtalk(f"【NGA 监控异常】{exc}\n请检查 Cookie 是否过期或是否被 NGA 限流。")
-        return 1
+        msg = str(exc)
+        print(f"[ERROR] {msg}", file=sys.stderr)
+        # 登录态失效需要立即告知用户；限流/503 属临时情况，静默跳过，
+        # 避免每 5 分钟向钉钉刷告警。连续失败会通过状态文件累计计数。
+        if "登录态失效" in msg:
+            send_dingtalk(f"【NGA 监控告警】{msg}\nCookie 可能已过期，请更新 NGA_COOKIES Secret。")
+            return 1
+        fails = state.get("consecutive_failures", 0) + 1
+        state["consecutive_failures"] = fails
+        save_state(state)
+        if fails == 6:  # 约 30 分钟持续失败才提醒一次
+            send_dingtalk("【NGA 监控提醒】已连续 30 分钟无法抓取（疑似被 NGA 限流），本次跳过。")
+        return 0  # 不视为工作流失败
 
     current_pids = [p["pid"] for p in posts]
 
@@ -360,6 +378,11 @@ def main() -> int:
 
     state["seen_pids"] = current_pids + state["seen_pids"]
     save_state(state)
+
+    # 抓取成功即清零连续失败计数
+    if state.get("consecutive_failures"):
+        state["consecutive_failures"] = 0
+        save_state(state)
 
     if not new_posts:
         print("[INFO] 无新增发言")
