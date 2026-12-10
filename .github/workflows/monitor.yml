@@ -59,9 +59,19 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state.json
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update NGA monitor state [skip ci]"
-            git push
-          else
+          if git diff --cached --quiet; then
             echo "state.json 无变化，跳过提交"
+            exit 0
           fi
+          git commit -m "chore: update NGA monitor state [skip ci]"
+          # 并发运行时远端可能已被其他任务更新，重试 rebase + push
+          for i in 1 2 3; do
+            if git push; then
+              echo "状态提交成功"
+              exit 0
+            fi
+            echo "push 冲突，第 $i 次 rebase 后重试"
+            git pull --rebase origin main || git rebase --abort
+          done
+          echo "::warning::状态提交失败（并发冲突），本次抓取结果可能重复推送"
+          exit 0
