@@ -11,6 +11,8 @@
   STATE_FILE       状态文件路径，默认 state.json
   NGA_HOSTS        自定义域名，逗号分隔，默认 ngabbs.com,bbs.nga.cn,nga.178.com
   DRY_RUN          设为 1 时不真正推送钉钉，仅打印
+  PUSH_RECENT      设为 N>0 时推送最近 N 条（手动模式，不影响增量基线）；
+                   设为 0 或未设置时为增量模式（只推新发言）
 """
 
 from __future__ import annotations
@@ -43,6 +45,10 @@ DRY_RUN = os.getenv("DRY_RUN", "") == "1"
 # 默认不逐条拉取精确发帖时间（会额外发起请求，容易触发 NGA 限流）
 FETCH_POST_TIME = os.getenv("FETCH_POST_TIME", "") == "1"
 HOSTS = [h.strip() for h in os.getenv("NGA_HOSTS", "ngabbs.com,bbs.nga.cn,nga.178.com").split(",") if h.strip()]
+try:
+    PUSH_RECENT = max(0, int(os.getenv("PUSH_RECENT", "0") or 0))
+except ValueError:
+    PUSH_RECENT = 0
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -295,6 +301,7 @@ def load_state() -> dict[str, Any]:
             raise ValueError("state 不是对象")
         data.setdefault("seen_pids", [])
         data.setdefault("initialized", False)
+        data.setdefault("recent_cache", [])
         return data
     except Exception as exc:  # noqa: BLE001
         print(f"[WARN] 状态文件读取失败，将重新初始化: {exc}", file=sys.stderr)
@@ -307,24 +314,100 @@ def save_state(state: dict[str, Any]) -> None:
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def update_cache(state: dict[str, Any], posts: list[dict[str, Any]], keep: int = 20) -> None:
+    """缓存最近 N 条发言全文，供手动推送在被限流时兜底。"""
+    now = datetime.now(CN_TZ).strftime("%m-%d %H:%M")
+    cache = []
+    for p in posts[:keep]:
+        cache.append({
+            "pid": p["pid"], "tid": p["tid"], "thread": p.get("thread", ""),
+            "forum": p.get("forum", ""), "content": p.get("content", ""),
+            "url": p.get("url", ""), "time": p.get("time", now),
+        })
+    state["recent_cache"] = cache
+    state["cache_time"] = now
+
+
 # --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
-def build_message(new_posts: list[dict[str, Any]], author: str = "-阿狼-") -> str:
+def build_message(
+    posts: list[dict[str, Any]],
+    author: str = "-阿狼-",
+    title: str = "【NGA 发言监控】",
+    limit: int | None = None,
+    start_index: int = 1,
+    footer: str = "",
+) -> str:
+    """构造钉钉文本消息。limit=None 表示不截断。"""
     now_dt = datetime.now(CN_TZ)
     now = now_dt.strftime("%Y-%m-%d %H:%M")
-    lines = [f"【NGA 发言监控】{author} (UID {AUTHOR_ID})", f"检查时间：{now}  新增 {len(new_posts)} 条", ""]
-    for i, post in enumerate(new_posts[:MAX_POSTS_PER_MSG], 1):
-        when = fetch_post_time(post) if FETCH_POST_TIME else now_dt.strftime("%H:%M")
+    shown = posts if limit is None else posts[:limit]
+    lines = [f"{title}{author} (UID {AUTHOR_ID})", f"检查时间：{now}  共 {len(shown)} 条", ""]
+    for i, post in enumerate(shown, start_index):
+        when = fetch_post_time(post) if FETCH_POST_TIME else post.get("time", now_dt.strftime("%H:%M"))
         lines.append(f"{i}. [{when}] {post['thread'] or '主题回复'}")
         if post["forum"]:
             lines.append(f"   版面：{post['forum']}")
         lines.append(f"   {post['content'] or '（无正文）'}")
         lines.append(f"   {post['url']}")
         lines.append("")
-    if len(new_posts) > MAX_POSTS_PER_MSG:
-        lines.append(f"……另有 {len(new_posts) - MAX_POSTS_PER_MSG} 条未展示，请前往页面查看")
+    if limit is not None and len(posts) > limit:
+        lines.append(f"……另有 {len(posts) - limit} 条未展示，请前往页面查看")
+    if footer:
+        lines.append(footer)
     return "\n".join(lines).strip()
+
+
+def push_recent_mode(state: dict[str, Any]) -> int:
+    """手动模式：推送最近 PUSH_RECENT 条发言（不影响增量基线）。"""
+    print(f"[INFO] 手动模式：推送最近 {PUSH_RECENT} 条发言")
+    posts = None
+    try:
+        posts = fetch_posts()
+        update_cache(state, posts, keep=max(PUSH_RECENT, 20))
+        save_state(state)
+        print("[INFO] 实时抓取成功，已更新缓存")
+    except RuntimeError as exc:
+        msg = str(exc)
+        print(f"[WARN] 实时抓取失败: {msg}", file=sys.stderr)
+        if "登录态失效" in msg:
+            send_dingtalk(f"【NGA 手动推送失败】{msg}\nCookie 可能已过期，请更新 NGA_COOKIES Secret。")
+            return 1
+
+    # 实时抓取失败则用缓存兜底
+    if posts:
+        source = "实时抓取"
+        recent = posts[:PUSH_RECENT]
+    else:
+        cached = state.get("recent_cache", [])
+        if not cached:
+            send_dingtalk("【NGA 手动推送失败】实时抓取被限流，且暂无缓存内容。\n请稍后再试或更新 Cookie。")
+            return 1
+        source = f"缓存（抓取于 {state.get('cache_time', '未知')}）"
+        recent = cached[:PUSH_RECENT]
+        print(f"[INFO] 使用缓存 {len(recent)} 条")
+
+    if not recent:
+        send_dingtalk("【NGA 手动推送】没有可推送的发言。")
+        return 0
+
+    footer = f"数据来源：{source}。此消息为手动触发，不影响自动增量推送。"
+    ok = True
+    # 分批发送，每批最多 MAX_POSTS_PER_MSG 条，避免钉钉消息过长
+    total_batches = (len(recent) + MAX_POSTS_PER_MSG - 1) // MAX_POSTS_PER_MSG
+    for batch_idx in range(total_batches):
+        chunk = recent[batch_idx * MAX_POSTS_PER_MSG:(batch_idx + 1) * MAX_POSTS_PER_MSG]
+        title = "【NGA 最近发言】"
+        if total_batches > 1:
+            title = f"【NGA 最近发言 {batch_idx + 1}/{total_batches}】"
+        batch_footer = footer
+        if batch_idx == total_batches - 1:
+            batch_footer += " 本批为最后一批。"
+        msg = build_message(chunk, title=title, limit=None, start_index=batch_idx * MAX_POSTS_PER_MSG + 1, footer=batch_footer)
+        if not send_dingtalk(msg):
+            ok = False
+    return 0 if ok else 1
 
 
 def main() -> int:
@@ -334,6 +417,10 @@ def main() -> int:
         return 2
 
     state = load_state()
+
+    # ---------- 手动模式：推送最近 N 条 ----------
+    if PUSH_RECENT > 0:
+        return push_recent_mode(state)
 
     # GitHub Actions 定时运行可能因高峰延迟而排队，避免短时间内重复执行
     last_check = state.get("last_check")
@@ -364,6 +451,7 @@ def main() -> int:
         return 0  # 不视为工作流失败
 
     current_pids = [p["pid"] for p in posts]
+    update_cache(state, posts)
 
     if not state["initialized"]:
         state["seen_pids"] = current_pids
@@ -389,7 +477,7 @@ def main() -> int:
         return 0
 
     print(f"[INFO] 发现 {len(new_posts)} 条新发言")
-    message = build_message(new_posts)
+    message = build_message(new_posts, title="【NGA 发言监控】", limit=MAX_POSTS_PER_MSG)
     ok = send_dingtalk(message)
     return 0 if ok else 1
 
