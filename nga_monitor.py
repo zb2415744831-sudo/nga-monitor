@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""NGA 用户发言监控 -> 钉钉机器人推送.
+
+通过环境变量注入敏感信息：
+  NGA_COOKIES      完整的 Cookie 请求头字符串
+  DINGTALK_WEBHOOK 钉钉机器人 Webhook 地址（含 access_token）
+  DINGTALK_SECRET  钉钉机器人加签密钥（SEC 开头）
+
+可选环境变量：
+  NGA_AUTHOR_ID    被监控用户 UID，默认 150058
+  STATE_FILE       状态文件路径，默认 state.json
+  NGA_HOSTS        自定义域名，逗号分隔，默认 ngabbs.com,bbs.nga.cn,nga.178.com
+  DRY_RUN          设为 1 时不真正推送钉钉，仅打印
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import html as html_mod
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import requests
+from bs4 import BeautifulSoup
+
+CN_TZ = timezone(timedelta(hours=8))
+
+AUTHOR_ID = os.getenv("NGA_AUTHOR_ID") or "150058"
+COOKIES = os.getenv("NGA_COOKIES", "").strip()
+WEBHOOK = os.getenv("DINGTALK_WEBHOOK", "").strip()
+SECRET = os.getenv("DINGTALK_SECRET", "").strip()
+STATE_FILE = Path(os.getenv("STATE_FILE", "state.json"))
+DRY_RUN = os.getenv("DRY_RUN", "") == "1"
+# 默认不逐条拉取精确发帖时间（会额外发起请求，容易触发 NGA 限流）
+FETCH_POST_TIME = os.getenv("FETCH_POST_TIME", "") == "1"
+HOSTS = [h.strip() for h in os.getenv("NGA_HOSTS", "ngabbs.com,bbs.nga.cn,nga.178.com").split(",") if h.strip()]
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+MAX_SEEN = 500          # 状态文件最多保留的 pid 数量
+MAX_POSTS_PER_MSG = 8   # 单条钉钉消息最多包含的发言数
+MAX_CONTENT_LEN = 1200  # 单条发言正文最大字符数
+
+SESSION = requests.Session()
+SESSION.headers.update(
+    {
+        "User-Agent": UA,
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+)
+if COOKIES:
+    # 允许直接粘贴浏览器复制的完整 Cookie 字符串
+    SESSION.headers["Cookie"] = COOKIES
+
+
+# --------------------------------------------------------------------------- #
+# 钉钉
+# --------------------------------------------------------------------------- #
+def _signed_webhook() -> str:
+    """生成带 timestamp + sign 的钉钉 Webhook URL。"""
+    ts = str(int(time.time() * 1000))
+    string_to_sign = f"{ts}\n{SECRET}"
+    hmac_code = hmac.new(SECRET.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256).digest()
+    sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
+    sep = "&" if "?" in WEBHOOK else "?"
+    return f"{WEBHOOK}{sep}timestamp={ts}&sign={sign}"
+
+
+def send_dingtalk(text: str) -> bool:
+    """推送钉钉文本消息，返回是否成功。"""
+    if DRY_RUN:
+        print("[DRY_RUN] 钉钉消息内容：\n" + text)
+        return True
+    if not WEBHOOK or not SECRET:
+        print("[ERROR] 缺少 DINGTALK_WEBHOOK 或 DINGTALK_SECRET", file=sys.stderr)
+        return False
+
+    url = _signed_webhook()
+    payload = {"msgtype": "text", "text": {"content": text}}
+    try:
+        resp = SESSION.post(url, json=payload, timeout=15, headers={"Content-Type": "application/json"})
+        data = resp.json()
+        if data.get("errcode") == 0:
+            print(f"[OK] 钉钉推送成功 ({len(text)} 字符)")
+            return True
+        print(f"[ERROR] 钉钉返回错误: {data}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[ERROR] 钉钉推送失败: {exc}", file=sys.stderr)
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# NGA 抓取
+# --------------------------------------------------------------------------- #
+def _fetch_html(url: str, retries: int = 2) -> str | None:
+    for attempt in range(retries + 1):
+        try:
+            resp = SESSION.get(url, timeout=25)
+            if resp.status_code != 200:
+                print(f"[WARN] HTTP {resp.status_code} (第 {attempt + 1} 次): {url}", file=sys.stderr)
+                time.sleep(2 ** attempt)
+                continue
+            raw = resp.content
+            # NGA 经典页面为 GB18030；若声明 UTF-8 则按 UTF-8 解码
+            ctype = resp.headers.get("Content-Type", "").lower()
+            if "utf-8" in ctype or "utf8" in ctype:
+                return raw.decode("utf-8", errors="replace")
+            return raw.decode("gb18030", errors="replace")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WARN] 请求失败 (第 {attempt + 1} 次) {url}: {exc}", file=sys.stderr)
+            time.sleep(2 ** attempt)
+    return None
+
+
+def _check_error(html: str) -> str | None:
+    """返回错误描述，正常则返回 None。"""
+    m = re.search(r"msgcodestart-->(.*?)<!--msgcodeend", html)
+    if m:
+        code = m.group(1).strip()
+        msg = re.search(r"msginfostart-->(.*?)<!--msginfoend", html)
+        text = msg.group(1).strip() if msg else ""
+        return f"NGA 错误 {code}: {text}"
+    if "你必须登录" in html or "请先登录" in html or "登录已过期" in html:
+        return "NGA 登录态失效"
+    return None
+
+
+def fetch_posts(hosts: list[str] | None = None) -> list[dict[str, Any]]:
+    """抓取用户发言列表，返回按 pid 倒序的帖子列表。"""
+    hosts = hosts or HOSTS
+    # 注意：NGA 对查询串顺序敏感，保持与浏览器一致的参数顺序更稳定
+    path = f"/thread.php?authorid={AUTHOR_ID}&searchpost=1&fid=0"
+
+    html = None
+    for host in hosts:
+        url = f"https://{host}{path}"
+        print(f"[INFO] 抓取 {url}")
+        candidate = _fetch_html(url)
+        if candidate is None:
+            continue
+        err = _check_error(candidate)
+        if err:
+            print(f"[WARN] {host}: {err}", file=sys.stderr)
+            continue
+        if "postcontent" in candidate and "topicrow" in candidate:
+            html = candidate
+            print(f"[OK] {host} 返回有效页面")
+            break
+        print(f"[WARN] {host} 页面无有效数据", file=sys.stderr)
+
+    if html is None:
+        raise RuntimeError("所有 NGA 域名均抓取失败（可能被限流或登录态失效）")
+
+    return parse_posts(html)
+
+
+def parse_posts(html: str) -> list[dict[str, Any]]:
+    """从用户发言页 HTML 中解析出逐条发言。"""
+    soup = BeautifulSoup(html, "html.parser")
+    posts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for span in soup.find_all("span", id=re.compile(r"^postcontent\d+_\d+$")):
+        m = re.match(r"postcontent(\d+)_(\d+)", span["id"])
+        if not m:
+            continue
+        tid, pid = m.group(1), m.group(2)
+        if pid in seen:
+            continue
+        seen.add(pid)
+
+        row = span.find_parent("tr")
+        thread_title = ""
+        forum = ""
+        if row:
+            topic = row.select_one("a.topic")
+            if topic:
+                thread_title = topic.get_text(strip=True)
+            titleadd = row.select_one("span.titleadd2")
+            if titleadd:
+                forum = titleadd.get_text(" ", strip=True)
+
+        content_html = span.decode_contents()
+        content_text = html_to_text(content_html)
+
+        posts.append(
+            {
+                "pid": pid,
+                "tid": tid,
+                "url": f"https://ngabbs.com/read.php?tid={tid}&pid={pid}",
+                "thread": thread_title,
+                "forum": forum,
+                "content": content_text,
+            }
+        )
+
+    # 页面按时间倒序，同时用 pid 兜底排序（NGA pid 全局递增）
+    posts.sort(key=lambda p: int(p["pid"]), reverse=True)
+    print(f"[INFO] 解析到 {len(posts)} 条发言")
+    return posts
+
+
+def fetch_post_time(post: dict[str, Any], hosts: list[str] | None = None) -> str:
+    """按 PID 获取该条回复的精确发布时间（北京时间字符串）。"""
+    hosts = hosts or HOSTS[:2]
+    path = f"/read.php?tid={post['tid']}&pid={post['pid']}"
+    for host in hosts:
+        html = _fetch_html(f"https://{host}{path}", retries=0)
+        if not html:
+            continue
+        err = _check_error(html)
+        if err:
+            continue
+        soup = BeautifulSoup(html, "html.parser")
+        date_el = soup.find("span", id=re.compile(r"^postdate\d+$"))
+        if date_el:
+            text = date_el.get_text(strip=True)
+            # 页面时间已是北京时间
+            try:
+                return datetime.strptime(text, "%Y-%m-%d %H:%M").strftime("%m-%d %H:%M")
+            except ValueError:
+                return text
+        # 兜底：从 JS 里读取 unix 时间戳
+        m = re.search(r"postArg\.proc\([^;]*?,\s*'?(1\d{9})'?,", html)
+        if m:
+            return datetime.fromtimestamp(int(m.group(1)), CN_TZ).strftime("%m-%d %H:%M")
+    return "时间未知"
+
+
+# --------------------------------------------------------------------------- #
+# BBCode / HTML 清洗
+# --------------------------------------------------------------------------- #
+def html_to_text(fragment: str) -> str:
+    """把 NGA 的 BBCode + HTML 片段转换为钉钉可读的纯文本。"""
+    s = html_mod.unescape(fragment)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
+
+    # 先清理 uid/pid 与格式标记，否则引用里会残留标签
+    s = re.sub(r"\[uid=\d+\](.*?)\[/uid\]", r"\1", s, flags=re.I | re.S)
+    s = re.sub(r"\[pid=[^\]]*\](.*?)\[/pid\]", r"\1", s, flags=re.I | re.S)
+    s = re.sub(r"\[/?(?:b|i|u|del|s|color|size|align|list|\*|indent|code|hide|fold|postbg|table|tr|td)\b[^\]]*\]", "", s, flags=re.I)
+
+    # 引用：保留摘要，避免刷屏；去掉 "Reply Post by ... (时间):" 前缀
+    def _quote(m: re.Match[str]) -> str:
+        inner = re.sub(r"\s+", " ", m.group(1)).strip()
+        inner = re.sub(r"^Reply Post by .*?\(\d{4}-\d\d-\d\d \d\d:\d\d\):\s*", "", inner, flags=re.I)
+        inner = inner.strip()
+        return f"「引用：{inner[:60]}…」" if len(inner) > 60 else f"「引用：{inner}」"
+
+    s = re.sub(r"\[quote\](.*?)\[/quote\]", _quote, s, flags=re.S | re.I)
+    s = re.sub(r"\[img\][^\[]*\[/img\]", "[图片]", s, flags=re.I | re.S)
+    s = re.sub(r"\[url=[^\]]*\](.*?)\[/url\]", r"\1", s, flags=re.I | re.S)
+    s = re.sub(r"\[url\](.*?)\[/url\]", r"\1", s, flags=re.I | re.S)
+    s = re.sub(r"\[s:ac:[^\]]*\]", "", s)  # NGA 表情
+    s = re.sub(r"\[[a-zA-Z][^\]]{0,40}\]", "", s)  # 其余未知标签
+    s = re.sub(r"[ \t]+\n", "\n", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    s = s.strip()
+    if len(s) > MAX_CONTENT_LEN:
+        s = s[:MAX_CONTENT_LEN] + "\n……（内容过长已截断）"
+    return s
+
+
+# --------------------------------------------------------------------------- #
+# 状态管理
+# --------------------------------------------------------------------------- #
+def load_state() -> dict[str, Any]:
+    if not STATE_FILE.exists():
+        return {"seen_pids": [], "initialized": False}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("state 不是对象")
+        data.setdefault("seen_pids", [])
+        data.setdefault("initialized", False)
+        return data
+    except Exception as exc:  # noqa: BLE001
+        print(f"[WARN] 状态文件读取失败，将重新初始化: {exc}", file=sys.stderr)
+        return {"seen_pids": [], "initialized": False}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    state["seen_pids"] = list(dict.fromkeys(state["seen_pids"]))[:MAX_SEEN]
+    state["last_check"] = datetime.now(CN_TZ).isoformat(timespec="seconds")
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- #
+# 主流程
+# --------------------------------------------------------------------------- #
+def build_message(new_posts: list[dict[str, Any]], author: str = "-阿狼-") -> str:
+    now_dt = datetime.now(CN_TZ)
+    now = now_dt.strftime("%Y-%m-%d %H:%M")
+    lines = [f"【NGA 发言监控】{author} (UID {AUTHOR_ID})", f"检查时间：{now}  新增 {len(new_posts)} 条", ""]
+    for i, post in enumerate(new_posts[:MAX_POSTS_PER_MSG], 1):
+        when = fetch_post_time(post) if FETCH_POST_TIME else now_dt.strftime("%H:%M")
+        lines.append(f"{i}. [{when}] {post['thread'] or '主题回复'}")
+        if post["forum"]:
+            lines.append(f"   版面：{post['forum']}")
+        lines.append(f"   {post['content'] or '（无正文）'}")
+        lines.append(f"   {post['url']}")
+        lines.append("")
+    if len(new_posts) > MAX_POSTS_PER_MSG:
+        lines.append(f"……另有 {len(new_posts) - MAX_POSTS_PER_MSG} 条未展示，请前往页面查看")
+    return "\n".join(lines).strip()
+
+
+def main() -> int:
+    missing = [n for n, v in (("NGA_COOKIES", COOKIES), ("DINGTALK_WEBHOOK", WEBHOOK), ("DINGTALK_SECRET", SECRET)) if not v]
+    if missing and not DRY_RUN:
+        print("[ERROR] 缺少环境变量: " + ", ".join(missing), file=sys.stderr)
+        return 2
+
+    state = load_state()
+
+    # GitHub Actions 定时运行可能因高峰延迟而排队，避免短时间内重复执行
+    last_check = state.get("last_check")
+    if last_check:
+        try:
+            last_dt = datetime.fromisoformat(last_check)
+            if datetime.now(CN_TZ) - last_dt < timedelta(minutes=4):
+                print("[INFO] 距上次检查不足 4 分钟，跳过本次运行")
+                return 0
+        except ValueError:
+            pass
+
+    try:
+        posts = fetch_posts()
+    except RuntimeError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        send_dingtalk(f"【NGA 监控异常】{exc}\n请检查 Cookie 是否过期或是否被 NGA 限流。")
+        return 1
+
+    current_pids = [p["pid"] for p in posts]
+
+    if not state["initialized"]:
+        state["seen_pids"] = current_pids
+        state["initialized"] = True
+        save_state(state)
+        print("[INFO] 首次运行：已记录现有发言作为基线，不推送历史内容")
+        send_dingtalk(f"【NGA 发言监控已启动】\n监控用户：-阿狼- (UID {AUTHOR_ID})\n基线记录 {len(current_pids)} 条发言，后续仅推送新增内容。")
+        return 0
+
+    old_seen = set(state["seen_pids"])
+    new_posts = [p for p in posts if p["pid"] not in old_seen]
+
+    state["seen_pids"] = current_pids + state["seen_pids"]
+    save_state(state)
+
+    if not new_posts:
+        print("[INFO] 无新增发言")
+        return 0
+
+    print(f"[INFO] 发现 {len(new_posts)} 条新发言")
+    message = build_message(new_posts)
+    ok = send_dingtalk(message)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

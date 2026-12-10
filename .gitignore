@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.env
+*.html
+*.sample.json
+
+.workbuddy/
+
+# 注意：state.json 不能被忽略，工作流需要把它提交回仓库以持久化去重状态
