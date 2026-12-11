@@ -490,6 +490,15 @@ def is_trading_day(d: datetime | None = None) -> tuple[bool, str]:
     return True, "交易日"
 
 
+def is_trading_time(d: datetime | None = None) -> bool:
+    """是否处于 A 股交易时段（北京时间 09:15-11:30 或 13:00-15:30）。"""
+    d = d or datetime.now(CN_TZ)
+    t = d.hour * 60 + d.minute
+    morning = 9 * 60 + 15 <= t <= 11 * 60 + 30
+    afternoon = 13 * 60 <= t <= 15 * 60 + 30
+    return morning or afternoon
+
+
 def main() -> int:
     missing = [n for n, v in (("NGA_COOKIES", COOKIES), ("DINGTALK_WEBHOOK", WEBHOOK), ("DINGTALK_SECRET", SECRET)) if not v]
     if missing and not DRY_RUN:
@@ -507,6 +516,11 @@ def main() -> int:
     if not trading:
         now = datetime.now(CN_TZ).strftime("%Y-%m-%d %A")
         print(f"[INFO] {now} 为{reason}，A 股休市，跳过本次抓取")
+        return 0
+    # 精确时间窗口：cron 用简单写法可能覆盖整点，这里再过滤一次
+    if not is_trading_time():
+        now = datetime.now(CN_TZ).strftime("%H:%M")
+        print(f"[INFO] 当前 {now} 不在交易时段（09:15-11:30 / 13:00-15:30），跳过")
         return 0
     # 节假日库降级时提醒一次（按年份去重，避免每 5 分钟刷屏）
     if reason.startswith("⚠️"):
