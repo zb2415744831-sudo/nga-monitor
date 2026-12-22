@@ -189,8 +189,8 @@
     "890456987"
   ],
   "initialized": true,
-  "consecutive_failures": 0,
-  "last_check": "2026-12-22T13:01:13+08:00",
+  "consecutive_failures": 1,
+  "last_check": "2026-12-22T13:06:08+08:00",
   "recent_cache": [
     {
       "pid": "891606821",
